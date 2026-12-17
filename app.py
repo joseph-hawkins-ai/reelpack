@@ -13,7 +13,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin, urlparse, unquote
+from urllib.parse import quote, urljoin, urlparse, unquote
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -224,12 +224,48 @@ def ytdlp_info(url, extractors):
     return items[:MAX_VIDEOS]
 
 
+def archive_items(final):
+    """archive.org: one file per film (an item lists each film in several formats)."""
+    m = re.match(r"/(?:details|download|embed)/([^/?#]+)", urlparse(final).path)
+    if not m:
+        return []
+    ident = m.group(1)
+    try:
+        with httpx.Client(timeout=30, headers={"User-Agent": UA}, follow_redirects=True) as c:
+            files = c.get(f"https://archive.org/metadata/{quote(ident)}").json().get("files") or []
+    except Exception:
+        return []
+    groups = {}
+    for f in files:
+        name = f.get("name") or ""
+        if ".thumbs/" in name or not name.lower().endswith(VIDEO_EXT):
+            continue
+        orig = f.get("original") or ""
+        key = orig if f.get("source") == "derivative" and orig.lower().endswith(VIDEO_EXT) else name
+        groups.setdefault(os.path.splitext(key)[0].lower(), []).append(f)
+    items = []
+    for key, fs in groups.items():
+        def rank(f):
+            n, fmt = f["name"].lower(), (f.get("format") or "").lower()
+            size = int(f.get("size") or 0)
+            fits = size <= MAX_FILE
+            return (fits, n.endswith(".mp4"), "h.264" in fmt, -size if not n.endswith(".mp4") else size)
+        best = max(fs, key=rank)
+        items.append({"url": f"https://archive.org/download/{quote(ident)}/{quote(best['name'])}",
+                      "title": best["name"]})
+    return items[:MAX_VIDEOS]
+
+
 def discover(url):
     final, ctype, text = fetch_page(url)
     check_allowed(final)
     if text is None or is_video_url(final):
         return [{"url": final, "title": None}]
     h = host_of(final)
+    if host_match(h, ["archive.org"]):
+        items = archive_items(final)
+        if items:
+            return items
     for dom, ex in YTDLP_SITES.items():
         if host_match(h, [dom]):
             items = ytdlp_info(final, ex)
