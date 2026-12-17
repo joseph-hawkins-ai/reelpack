@@ -252,7 +252,7 @@ def archive_items(final):
             return (fits, n.endswith(".mp4"), "h.264" in fmt, -size if not n.endswith(".mp4") else size)
         best = max(fs, key=rank)
         items.append({"url": f"https://archive.org/download/{quote(ident)}/{quote(best['name'])}",
-                      "title": best["name"]})
+                      "title": best["name"].rsplit("/", 1)[-1]})
     return items[:MAX_VIDEOS]
 
 
