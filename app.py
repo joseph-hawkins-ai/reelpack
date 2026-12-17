@@ -501,8 +501,31 @@ def job_zip(jid: str):
 
 
 @app.get("/healthz")
-def health():
-    return {"ok": True}
+def health(mem: int = 0):
+    out = {"ok": True}
+    if mem:
+        stat = {}
+        for f in ("memory.current", "memory.peak", "memory.max"):
+            try:
+                stat[f] = open("/sys/fs/cgroup/" + f).read().strip()
+            except Exception:
+                pass
+        try:
+            for line in open("/sys/fs/cgroup/memory.stat"):
+                k, v = line.split()
+                if k in ("anon", "file", "shmem", "file_dirty", "file_writeback", "active_file", "inactive_file"):
+                    stat[k] = int(v)
+        except Exception:
+            pass
+        try:
+            for line in open("/proc/mounts"):
+                parts = line.split()
+                if parts[1] in ("/", "/tmp"):
+                    stat["mount " + parts[1]] = parts[2]
+        except Exception:
+            pass
+        out["mem"] = stat
+    return out
 
 
 app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static"), html=True), name="static")
