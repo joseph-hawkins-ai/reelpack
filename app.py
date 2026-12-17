@@ -50,7 +50,6 @@ BLOCKED = [
 # yt-dlp extractors we allow: its generic one plus sites that permit downloads.
 YTDLP_SITES = {
     "archive.org": ["ArchiveOrg"],
-    "commons.wikimedia.org": ["WikimediaCommons"],
     "ted.com": ["TedTalk", "TedEmbed", "TedSeries", "TedPlaylist"],
     "vimeo.com": ["Vimeo", "VimeoOnDemand", "VimeoUser", "VimeoAlbum", "VimeoChannel", "VimeoGroups", "VimeoShowcase"],
 }
@@ -127,28 +126,57 @@ def clean(u, base):
 
 def is_video_url(u):
     path = unquote(urlparse(u).path).lower()
+    if "/wiki/" in path or "special:" in path or "/w/index.php" in path:
+        return False  # wiki pages named after a file, e.g. File:Clip.webm
     return path.endswith(VIDEO_EXT + HLS_EXT)
+
+
+def file_key(u):
+    parts = [p for p in unquote(urlparse(u).path).lower().split("/") if p]
+    if not parts:
+        return u
+    if "transcoded" in parts and len(parts) >= 2:
+        return parts[-2]  # .../transcoded/x/xy/Name.webm/Name.webm.480p.webm
+    return parts[-1]
 
 
 def scrape(page_url, text):
     found = []
 
+    keys = set()
+
     def add(u, title=None):
         u = clean(u, page_url) if u else None
-        if u and u not in [f["url"] for f in found] and not host_match(host_of(u), BLOCKED):
-            found.append({"url": u, "title": title})
+        if not u or host_match(host_of(u), BLOCKED):
+            return
+        k = file_key(u)
+        if u in [f["url"] for f in found] or k in keys:
+            return
+        keys.add(k)
+        found.append({"url": u, "title": title})
+
+    def attr(tag, name):
+        m = re.search(r"\b" + name + r"\s*=\s*([\"'])(.*?)\1", tag, re.I | re.S)
+        return m.group(2) if m else None
+
+    def score(tag):
+        u = attr(tag, "src") or ""
+        path = urlparse(html.unescape(u)).path.lower()
+        h = attr(tag, "data-height") or attr(tag, "height") or attr(tag, "res") or attr(tag, "size") or ""
+        h = int(h) if h.isdigit() else 0
+        hs = h if 0 < h <= 1080 else (0 if h == 0 else -1)
+        e = os.path.splitext(path)[1]
+        ext = 3 if e == ".mp4" else 2 if e == ".webm" else 1 if e in VIDEO_EXT + HLS_EXT else 0
+        return (ext > 0, hs, ext)
 
     # one file per <video> element: its alternate <source>s are the same video
-    src_re = re.compile(r"\bsrc\s*=\s*([\"'])(.*?)\1", re.I | re.S)
     for m in re.finditer(r"<video\b([^>]*)>(.*?)</video>", text, re.I | re.S):
-        cands = [x.group(2) for x in src_re.finditer(m.group(1))]
-        cands += [x.group(2) for t in re.finditer(r"<source\b[^>]*>", m.group(2), re.I)
-                  for x in src_re.finditer(t.group(0))]
-        cands = [c for c in cands if c and not c.startswith(("blob:", "data:"))]
-        if cands:
-            pick = next((c for c in cands if ".mp4" in c.lower()), None) or \
-                next((c for c in cands if ".webm" in c.lower()), None) or cands[0]
-            add(pick)
+        tags = ["<v " + m.group(1) + ">"] + re.findall(r"<source\b[^>]*>", m.group(2), re.I)
+        tags = [t for t in tags if (attr(t, "src") or "") and not attr(t, "src").startswith(("blob:", "data:"))]
+        if tags:
+            best = max(tags, key=score)
+            title = attr("<v " + m.group(1) + ">", "data-mwtitle") or attr("<v " + m.group(1) + ">", "title")
+            add(attr(best, "src"), title)
     for m in re.finditer(r"<meta\b[^>]+>", text, re.I):
         tag = m.group(0)
         prop = re.search(r"(?:property|name)\s*=\s*[\"']([^\"']+)", tag, re.I)
@@ -167,7 +195,8 @@ def scrape(page_url, text):
     # bare links inside scripts / JSON
     for m in re.finditer(r"(https?:(?:\\?/){2}[^\s\"'<>()]+?\.(?:mp4|webm|mov|m4v|m3u8)(?:\?[^\s\"'<>()\\]*)?)(?=[\"'\s<>)\\])",
                          text, re.I):
-        add(m.group(1))
+        if is_video_url(clean(m.group(1), page_url) or ""):
+            add(m.group(1))
     # prefer mp4 over m3u8 duplicates of the same stream; keep order
     return found
 
@@ -319,7 +348,10 @@ def run_job(job_id):
             except Exception:
                 view["status"] = "failed"
                 continue
-            ok, dur = probe(path) if path else (False, 0)
+            if not path:
+                view["status"] = "failed"
+                continue
+            ok, dur = probe(path)
             if not ok or dur <= 0:
                 view["status"] = "not a video"
                 if path and os.path.exists(path):
