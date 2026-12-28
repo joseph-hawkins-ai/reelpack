@@ -119,6 +119,10 @@ function show(j,id){
 }
 // on a phone the answer sits below the fold: bring it into view
 const see=()=>{const r=st.getBoundingClientRect();if(r.top<0||r.bottom>innerHeight)st.scrollIntoView({block:r.height>innerHeight?'start':'center'})};
+// a new link replaces the old one, so two links never end up stuck together
+u.addEventListener('focus',()=>setTimeout(()=>u.select(),0));
+u.addEventListener('paste',e=>{const t=(e.clipboardData||{getData:()=>''}).getData('text').trim();
+  if(/https?:\/\//i.test(t)){e.preventDefault();u.value=t}});
 f.addEventListener('submit',async e=>{
   e.preventDefault();
   const url=u.value.trim(); if(!url)return;

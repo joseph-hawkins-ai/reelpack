@@ -68,6 +68,13 @@ LOCK = threading.Lock()
 POOL = ThreadPoolExecutor(max_workers=2)
 
 
+class Silent:
+    """yt-dlp prints the whole link when it fails; the log should only ever hold the site's name."""
+    def debug(self, msg):
+        pass
+    info = warning = error = debug
+
+
 class Friendly(Exception):
     """An error in words for the visitor: a heading, a sentence, and a code for the log."""
     def __init__(self, msg, title=None, code="error"):
@@ -311,7 +318,7 @@ def frames(page_url, text):
 def ytdlp_info(url, extractors):
     if yt_dlp is None:
         return []
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": False,
+    opts = {"quiet": True, "no_warnings": True, "logger": Silent(), "skip_download": True, "noplaylist": False,
             "allowed_extractors": extractors, "playlistend": MAX_VIDEOS, "socket_timeout": 20,
             "extract_flat": False, "http_headers": {"User-Agent": UA}}
     try:
@@ -498,7 +505,7 @@ def download_ytdlp(job, item, dest_base, budget):
     def hook(d):
         if d.get("downloaded_bytes"):
             item["bytes"] = d["downloaded_bytes"]
-    opts = {"quiet": True, "no_warnings": True, "allowed_extractors": item["extractors"],
+    opts = {"quiet": True, "no_warnings": True, "logger": Silent(), "allowed_extractors": item["extractors"],
             "outtmpl": dest_base + ".%(ext)s", "noplaylist": True, "socket_timeout": 30,
             "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "merge_output_format": "mp4",
             "max_filesize": min(budget, MAX_FILE), "progress_hooks": [hook],
@@ -526,7 +533,8 @@ def run_job(job_id):
         check_allowed(job["url"])
         items = discover(job)
         if not items:
-            raise Friendly("The page opened, but there was no video file in it that Reelpack can read. If this is a "
+            raise Friendly("The page opened, but there was no video file in it that Reelpack can read. Photos, maps and "
+                           "plain web pages have nothing to zip. If this is a "
                            "list of videos, open one of them and paste that page's link instead.",
                            "No video found on that page", "no-video")
         for n, it in enumerate(items, 1):  # streams are named by a long code: say something readable
