@@ -27,7 +27,10 @@
   input::placeholder{color:#9A9286}
   button{font:inherit;font-weight:600;border:0;border-radius:9px;padding:0 22px;min-height:48px;cursor:pointer;background:var(--accent);color:var(--accent-ink);white-space:nowrap}
   button:disabled{opacity:.55;cursor:default}
-  .hint{font-size:14px;color:var(--muted);margin:12px 4px 0}
+  .sites{margin:20px 4px 0;font-size:15px;display:grid;gap:12px}
+  .sites div{display:grid;grid-template-columns:104px 1fr;gap:16px}
+  .sites dt{font-weight:600} .sites dd{margin:0;color:var(--ink);max-width:36em}
+  .no dt{color:var(--bad)} .yes dt{color:var(--ok)}
   #status{margin-top:40px}
   .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px}
   .panel h2{font-size:18px;margin:0 0 4px;font-weight:600}
@@ -52,6 +55,7 @@
     header{margin-bottom:48px}
     form{flex-direction:column;padding:6px}
     button{min-height:52px}
+    .sites div{grid-template-columns:1fr;gap:0}
     .how{grid-template-columns:1fr;gap:20px;margin-top:56px}
   }
 </style>
@@ -67,10 +71,13 @@
   <p class="lede">Paste a link. Reelpack finds the videos on that page, downloads them and hands you a single .zip file. One video or twenty, it works the same.</p>
 
   <form id="f" autocomplete="off">
-    <input id="u" type="url" inputmode="url" placeholder="https://example.com/page-with-videos" aria-label="Link to a page with videos" required>
+    <input id="u" type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste a link" aria-label="Link to a page with videos" required>
     <button id="go" type="submit">Make zip</button>
   </form>
-  <p class="hint">Works with pages that offer their videos for download, direct video links (.mp4, .webm, .mov) and streams (.m3u8).</p>
+  <dl class="sites">
+    <div class="no"><dt>Don't work</dt><dd>YouTube, TikTok, Instagram, Facebook, X, Reddit, Vimeo, TED, Netflix and other sites that don't allow downloads.</dd></div>
+    <div class="yes"><dt>Work</dt><dd>Internet Archive, Wikimedia Commons, NASA, Dareful, and direct links to a video file (.mp4, .webm, .mov).</dd></div>
+  </dl>
 
   <div id="status" aria-live="polite"></div>
 
@@ -81,7 +88,7 @@
   </section>
 
   <footer>
-    For videos you have the right to download. Sites that forbid downloading, such as YouTube, TikTok, Instagram, Facebook and X, are not supported, and protected (DRM) video is never unlocked. Up to 20 videos and 1.5&nbsp;GB per link.
+    For videos you have the right to download. Protected (DRM) video is never unlocked. Up to 20 videos, 1&nbsp;GB each and 1.5&nbsp;GB in all per link.
   </footer>
 </div>
 <script>
@@ -101,7 +108,7 @@ function list(items){
     return `<li><span class="t">${esc(i.title)}</span><span class="s ${c}">${esc(s)}</span></li>`}).join('')+'</ul>';
 }
 function show(j,id){
-  if(j.state==='error'){st.innerHTML=`<div class="panel error"><h2>No zip this time</h2><p>${esc(j.error)}</p>${list(j.items)}</div>`;return true}
+  if(j.state==='error'){st.innerHTML=`<div class="panel error"><h2>${esc(j.title||'No zip this time')}</h2><p>${esc(j.error)}</p>${list(j.items)}</div>`;return true}
   if(j.state==='ready'){
     const n=j.count;
     st.innerHTML=`<div class="panel"><h2>${n} video${n>1?'s':''} ready</h2><p>${esc(j.zip_name)} · ${mb(j.zip_bytes)}</p>${list(j.items)}

@@ -13,7 +13,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, urljoin, urlparse, unquote
+from urllib.parse import parse_qs, quote, urljoin, urlparse, unquote
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -37,22 +37,27 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv", ".ogg", ".avi", ".3gp", ".mpg", ".mpeg", ".ts")
 HLS_EXT = (".m3u8",)
 
-# Sites whose terms forbid downloading: we refuse them outright.
-BLOCKED = [
-    "youtube.com", "youtu.be", "youtube-nocookie.com", "tiktok.com", "instagram.com",
-    "facebook.com", "fb.watch", "fbcdn.net", "twitter.com", "x.com", "twimg.com",
-    "netflix.com", "hulu.com", "disneyplus.com", "primevideo.com", "amazon.com",
-    "max.com", "hbomax.com", "twitch.tv", "snapchat.com", "linkedin.com",
-    "pinterest.com", "reddit.com", "redd.it", "threads.net", "threads.com", "spotify.com",
-    "dailymotion.com", "bilibili.com", "kick.com", "rumble.com", "patreon.com",
-    "onlyfans.com", "googlevideo.com", "apple.com", "paramountplus.com", "peacocktv.com",
-]
-# yt-dlp extractors we allow: its generic one plus sites that permit downloads.
-YTDLP_SITES = {
-    "archive.org": ["ArchiveOrg"],
-    "ted.com": ["TedTalk", "TedEmbed", "TedSeries", "TedPlaylist"],
-    "vimeo.com": ["Vimeo", "VimeoOnDemand", "VimeoUser", "VimeoAlbum", "VimeoChannel", "VimeoGroups", "VimeoShowcase"],
+# Sites whose terms forbid downloading (or forbid tools like this one): refused outright.
+# domain -> the name a visitor knows it by
+BLOCKED = {
+    "youtube.com": "YouTube", "youtu.be": "YouTube", "youtube-nocookie.com": "YouTube",
+    "googlevideo.com": "YouTube", "tiktok.com": "TikTok", "tiktokv.com": "TikTok", "tiktokcdn.com": "TikTok",
+    "instagram.com": "Instagram", "cdninstagram.com": "Instagram",
+    "facebook.com": "Facebook", "fb.watch": "Facebook", "fb.com": "Facebook", "fbcdn.net": "Facebook",
+    "twitter.com": "X (Twitter)", "x.com": "X (Twitter)", "twimg.com": "X (Twitter)",
+    "netflix.com": "Netflix", "hulu.com": "Hulu", "disneyplus.com": "Disney+",
+    "primevideo.com": "Prime Video", "amazon.com": "Amazon", "max.com": "Max", "hbomax.com": "Max",
+    "twitch.tv": "Twitch", "snapchat.com": "Snapchat", "linkedin.com": "LinkedIn",
+    "pinterest.com": "Pinterest", "pin.it": "Pinterest", "reddit.com": "Reddit", "redd.it": "Reddit",
+    "threads.net": "Threads", "threads.com": "Threads", "spotify.com": "Spotify",
+    "dailymotion.com": "Dailymotion", "dai.ly": "Dailymotion", "bilibili.com": "Bilibili",
+    "kick.com": "Kick", "rumble.com": "Rumble", "patreon.com": "Patreon", "onlyfans.com": "OnlyFans",
+    "apple.com": "Apple", "paramountplus.com": "Paramount+", "peacocktv.com": "Peacock",
+    "vimeo.com": "Vimeo", "vimeocdn.com": "Vimeo", "ted.com": "TED", "tedcdn.com": "TED",
+    "coverr.co": "Coverr",
 }
+# Ads for a paid stock library, shown on free-clip sites: not the page's own videos.
+AD_VIDEO = re.compile(r"^https?://[^/]*picdn\.net/shutterstock/|^https?://[^/]*shutterstock\.com/", re.I)
 YTDLP_GENERIC = ["Generic"]
 
 app = FastAPI(title="Reelpack")
@@ -62,7 +67,15 @@ POOL = ThreadPoolExecutor(max_workers=2)
 
 
 class Friendly(Exception):
-    pass
+    """An error in words for the visitor: a heading, a sentence, and a code for the log."""
+    def __init__(self, msg, title=None, code="error"):
+        super().__init__(msg)
+        self.title, self.code = title, code
+
+
+def log(host, outcome):
+    """One line per job: the site's host and how it ended. Never the full link."""
+    print(f"job host={host or '-'} outcome={outcome}", flush=True)
 
 
 # ---------------------------------------------------------------- safety
@@ -77,35 +90,78 @@ def host_match(host, domains):
 def check_public(url):
     p = urlparse(url)
     if p.scheme not in ("http", "https") or not p.hostname:
-        raise Friendly("That doesn't look like a web link. Paste a full address starting with https://")
+        raise Friendly("Copy the link again from your browser's address bar or the Share button, then paste it here.",
+                       "That doesn't look like a link", "not-a-link")
     try:
         infos = socket.getaddrinfo(p.hostname, None)
     except socket.gaierror:
-        raise Friendly("We couldn't find that website. Check the link for typos and try again.")
+        raise Friendly(f"There is no website at {p.hostname}. Check the link for typos and try again.",
+                       "We couldn't find that website", "no-such-site")
+    except (UnicodeError, ValueError):
+        raise Friendly("Check the link for typos and try again.", "That doesn't look like a link", "not-a-link")
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            raise Friendly("That link points to a private address, so we can't open it.")
+            raise Friendly("That link points to a private address, so Reelpack can't open it.",
+                           "We can't open that link", "private-address")
+
+
+def site_name(host):
+    for d, n in BLOCKED.items():
+        if host == d or host.endswith("." + d):
+            return n
+    return host[4:] if host.startswith("www.") else host
 
 
 def check_allowed(url):
     h = host_of(url)
     if host_match(h, BLOCKED):
-        raise Friendly(
-            "That site doesn't allow its videos to be downloaded, so Reelpack can't take them. "
-            "Try a page where the video is offered for download.")
+        n = site_name(h)
+        raise Friendly(f"This link goes to {n}, which doesn't allow its videos to be downloaded by tools like "
+                       "this one, so no zip was made. Try a link from another site.",
+                       f"{n} links don't work here", "blocked-site:" + n.replace(" ", ""))
+
+
+def _guard(request):
+    """Runs before every request, so also on each redirect."""
+    check_public(str(request.url))
+    check_allowed(str(request.url))
+
+
+def client(**kw):
+    kw.setdefault("headers", {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    return httpx.Client(follow_redirects=True, event_hooks={"request": [_guard]}, **kw)
+
+
+def unwrap(url):
+    """google.com/url?q=... and similar: the real address is in the link itself."""
+    p = urlparse(url)
+    h = host_of(url)
+    if re.search(r"(^|\.)google\.[a-z.]{2,6}$", h) and p.path in ("/url", "/goto"):
+        q = parse_qs(p.query)
+        for k in ("q", "url"):
+            if q.get(k, [""])[0].startswith(("http://", "https://")):
+                return q[k][0]
+    return url
 
 
 # ---------------------------------------------------------------- discovery
-def fetch_page(url):
-    with httpx.Client(follow_redirects=True, timeout=25, headers={"User-Agent": UA,
-                      "Accept-Language": "en-US,en;q=0.9"}) as c:
-        with c.stream("GET", url) as r:
+def fetch_page(url, referer=None, hops=0):
+    with client(timeout=25) as c:
+        with c.stream("GET", url, headers={"Referer": referer} if referer else None) as r:
             ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
             final = str(r.url)
             if r.status_code >= 400:
-                raise Friendly(f"The website answered with an error ({r.status_code}). "
-                               "Check the link opens in your browser, then try again.")
+                n, code = site_name(host_of(final)), r.status_code
+                if code in (404, 410):
+                    raise Friendly(f"{n} says this page doesn't exist ({code}). Copy the link again and retry.",
+                                   "That page is gone", f"http-{code}")
+                if code in (401, 402, 403, 406, 429, 451):
+                    raise Friendly(f"{n} refused to let Reelpack open this page (error {code}). Some sites turn "
+                                   "away every download tool, even when the page opens fine in your browser. "
+                                   "Try a link from another site.", f"{n} turned us away", f"http-{code}")
+                raise Friendly(f"{n} answered with an error ({code}). Try again in a few minutes.",
+                               f"{n} isn't answering properly", f"http-{code}")
             if ctype.startswith("video/") or ctype in ("application/vnd.apple.mpegurl", "application/x-mpegurl"):
                 return final, ctype, None
             body = b""
@@ -113,7 +169,13 @@ def fetch_page(url):
                 body += chunk
                 if len(body) > 6_000_000:
                     break
-            return final, ctype, body.decode(r.encoding or "utf-8", "replace")
+            text = body.decode(r.encoding or "utf-8", "replace")
+    m = re.search(r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[^>]*?url\s*=\s*['\"]?([^\"'> ]+)", text[:20000], re.I)
+    if m and hops < 2 and len(text) < 20000:  # a bare "you are being redirected" page
+        nxt = clean(m.group(1), final)
+        if nxt and nxt != final:
+            return fetch_page(nxt, referer, hops + 1)
+    return final, ctype, text
 
 
 def clean(u, base):
@@ -126,6 +188,8 @@ def clean(u, base):
 
 def is_video_url(u):
     path = unquote(urlparse(u).path).lower()
+    if "favicon" in path or AD_VIDEO.match(u):
+        return False
     if "/wiki/" in path or "special:" in path or "/w/index.php" in path:
         return False  # wiki pages named after a file, e.g. File:Clip.webm
     return path.endswith(VIDEO_EXT + HLS_EXT)
@@ -147,7 +211,7 @@ def scrape(page_url, text):
 
     def add(u, title=None):
         u = clean(u, page_url) if u else None
-        if not u or host_match(host_of(u), BLOCKED):
+        if not u or host_match(host_of(u), BLOCKED) or AD_VIDEO.match(u):
             return
         k = file_key(u)
         if u in [f["url"] for f in found] or k in keys:
@@ -197,8 +261,47 @@ def scrape(page_url, text):
                          text, re.I):
         if is_video_url(clean(m.group(1), page_url) or ""):
             add(m.group(1))
-    # prefer mp4 over m3u8 duplicates of the same stream; keep order
-    return found
+    return best_sizes(found)
+
+
+SIZE = re.compile(r"[-_.]?(?:\d{3,4}x)?(240|360|480|540|576|720|1080|1440|2160)(?:p(?:24|25|30|50|60)?)?(?=$|[-_.])", re.I)
+
+
+def best_sizes(found):
+    """The same film offered in several sizes: keep the best, up to 1080p; the rest are spares.
+    Only files in one folder whose names differ in nothing but the size count as the same film."""
+    groups, order = {}, []
+    for f in found:
+        path = unquote(urlparse(f["url"]).path)
+        folder, name = path.rsplit("/", 1) if "/" in path else ("", path)
+        stem, ext = os.path.splitext(name)
+        sizes = SIZE.findall(stem)
+        if len(sizes) == 1:
+            k = (host_of(f["url"]), folder, SIZE.sub("", stem).lower())
+            h = int(sizes[0])
+        else:
+            k, h = (f["url"],), 0
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(((h if h <= 1080 else 1080 - h, ext.lower() == ".mp4"), f))
+    out = []
+    for k in order:
+        fs = [f for _, f in sorted(groups[k], key=lambda t: t[0], reverse=True)]
+        out.append(dict(fs[0], spares=[f["url"] for f in fs[1:]]))
+    return out
+
+
+def frames(page_url, text):
+    """Addresses of players the page embeds in iframes."""
+    out = []
+    for m in re.finditer(r"<iframe\b[^>]*>", text, re.I):
+        for a in ("src", "data-src", "data-lazy-src", "data-litespeed-src"):
+            v = re.search(r"(?<![\w-])" + a + r"\s*=\s*([\"'])(.*?)\1", m.group(0), re.I | re.S)
+            u = clean(v.group(2), page_url) if v and v.group(2).strip() else None
+            if u and u not in out and u != page_url:
+                out.append(u)
+    return out
 
 
 def ytdlp_info(url, extractors):
@@ -256,9 +359,37 @@ def archive_items(final):
     return items[:MAX_VIDEOS]
 
 
-def discover(url):
-    final, ctype, text = fetch_page(url)
+def nasa_items(final):
+    """images.nasa.gov builds its pages by script; NASA's public API lists the files."""
+    m = re.match(r"/details/([^/?#]+)", urlparse(final).path)
+    if not m:
+        return []
+    ident = unquote(m.group(1))
+    try:
+        with client(timeout=30) as c:
+            r = c.get(f"https://images-api.nasa.gov/asset/{quote(ident)}").json()
+        hrefs = [i["href"].replace("http://", "https://", 1) for i in r["collection"]["items"]]
+    except Exception:
+        return []
+    vids = [h for h in hrefs if h.lower().endswith((".mp4", ".mov"))]
+    rank = ["~large.mp4", "~medium.mp4", "~orig.mp4", "~small.mp4", "~mobile.mp4"]
+    vids.sort(key=lambda h: next((i for i, e in enumerate(rank) if h.lower().endswith(e)), 9))
+    return [{"url": quote(vids[0], safe=":/%~"), "title": ident, "spares": [quote(v, safe=":/%~") for v in vids[1:3]]}] if vids else []
+
+
+def mixkit_items(final, items):
+    """Mixkit's terms forbid tools that download its clips in bulk: one clip page, one clip."""
+    m = re.search(r"-(\d+)/?$", urlparse(final).path)
+    if not m:
+        raise Friendly("Mixkit doesn't allow tools to download its clips in bulk. Open one clip on Mixkit and "
+                       "paste the link of that clip's own page.", "One Mixkit clip at a time", "mixkit-list")
+    return [i for i in items if f"/{m.group(1)}/" in i["url"]][:1]
+
+
+def discover(job):
+    final, ctype, text = fetch_page(unwrap(job["url"]))
     check_allowed(final)
+    job["page"] = final
     if text is None or is_video_url(final):
         return [{"url": final, "title": None}]
     h = host_of(final)
@@ -266,14 +397,43 @@ def discover(url):
         items = archive_items(final)
         if items:
             return items
-    for dom, ex in YTDLP_SITES.items():
-        if host_match(h, [dom]):
-            items = ytdlp_info(final, ex)
-            if items:
-                return items
+    if h == "images.nasa.gov":
+        items = nasa_items(final)
+        if items:
+            return items
     items = scrape(final, text)
+    if host_match(h, ["mixkit.co"]):
+        items = mixkit_items(final, items)
+    embeds = frames(final, text)
+    seen = {i["url"] for i in items}
+    barred = []
+    for fr in [e for e in embeds if not host_match(host_of(e), BLOCKED)][:6]:
+        if len(items) >= MAX_VIDEOS:
+            break
+        if host_match(host_of(fr), ["googletagmanager.com", "doubleclick.net", "google.com", "recaptcha.net"]):
+            continue
+        try:
+            ffinal, _, ftext = fetch_page(fr, referer=final)
+            more = [{"url": ffinal, "title": None}] if ftext is None else (
+                archive_items(ffinal) if host_match(host_of(ffinal), ["archive.org"]) else scrape(ffinal, ftext))
+        except Exception:
+            continue
+        for it in more:
+            if it["url"] not in seen:
+                seen.add(it["url"])
+                items.append(it)
     if not items:
-        items = ytdlp_info(final, YTDLP_GENERIC)
+        items = [i for i in ytdlp_info(final, YTDLP_GENERIC) if not AD_VIDEO.match(i["info"].get("url") or "")]
+    if not items:
+        for e in embeds:
+            if host_match(host_of(e), BLOCKED) and site_name(host_of(e)) not in barred:
+                barred.append(site_name(host_of(e)))
+        if not barred and re.search(r"youtube(?:-nocookie)?\.com(?:\\?/)+embed|ytimg\.com(?:\\?/)+vi(?:_webp)?(?:\\?/)", text):
+            barred = ["YouTube"]
+        if barred:
+            n = " and ".join(barred[:2])
+            raise Friendly(f"The video on this page is played from {n}, which doesn't allow downloads by tools "
+                           "like this one, so no zip was made.", f"That video is on {n}", "embed-blocked")
     return items[:MAX_VIDEOS]
 
 
@@ -297,9 +457,12 @@ def probe(path):
 
 def download_direct(job, item, dest_base, budget):
     u = item["url"]
+    check_public(u)
+    check_allowed(u)
     if urlparse(u).path.lower().endswith(".m3u8"):
         out = dest_base + ".mp4"
-        cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-user_agent", UA, "-i", u,
+        cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-user_agent", UA,
+               "-protocol_whitelist", "http,https,tcp,tls,crypto", "-i", u,
                "-c", "copy", "-bsf:a", "aac_adtstoasc", "-fs", str(min(budget, MAX_FILE)), out]
         subprocess.run(cmd, timeout=JOB_TIMEOUT, capture_output=True)
         return out if os.path.exists(out) else None
@@ -308,7 +471,7 @@ def download_direct(job, item, dest_base, budget):
         ext = ".mp4"
     out = dest_base + ext
     got = 0
-    with httpx.Client(follow_redirects=True, timeout=60, headers={"User-Agent": UA, "Referer": job["url"]}) as c:
+    with client(timeout=60, headers={"User-Agent": UA, "Referer": job["page"]}) as c:
         with c.stream("GET", u) as r:
             if r.status_code >= 400:
                 return None
@@ -349,16 +512,19 @@ def download_ytdlp(job, item, dest_base, budget):
 
 def run_job(job_id):
     job = JOBS[job_id]
+    job["page"] = job["url"]
+    host, outcome = host_of(job["url"]), "error"
     jdir = os.path.join(WORK, job_id)
     os.makedirs(jdir, exist_ok=True)
     try:
         job["state"] = "finding"
         check_public(job["url"])
         check_allowed(job["url"])
-        items = discover(job["url"])
+        items = discover(job)
         if not items:
-            raise Friendly("We couldn't find any video on that page. Some sites hide their videos "
-                           "or don't allow downloads. Try the link to the video itself if you have it.")
+            raise Friendly("The page opened, but there was no video file in it that Reelpack can read. If this is a "
+                           "list of videos, open one of them and paste that page's link instead.",
+                           "No video found on that page", "no-video")
         job["items"] = [{"title": it.get("title") or os.path.basename(unquote(urlparse(it["url"]).path)) or "video",
                          "status": "waiting", "bytes": 0} for it in items]
         job["state"] = "downloading"
@@ -377,7 +543,18 @@ def run_job(job_id):
                 continue
             try:
                 fn = download_ytdlp if it.get("ytdlp") else download_direct
-                path = fn(job, _Live(it, view), base, MAX_TOTAL - used)
+                path, big = None, False
+                for u in [it["url"]] + (it.get("spares") or []):
+                    try:
+                        path = fn(job, _Live(dict(it, url=u), view), base, MAX_TOTAL - used)
+                    except Friendly as e:  # too big: a smaller size of the same film may fit
+                        if str(e) != "too_big":
+                            raise
+                        big = True
+                    if path:
+                        break
+                if not path and big:
+                    raise Friendly("too_big")
             except Friendly as e:
                 view["status"] = "too big" if str(e) == "too_big" else "failed"
                 continue
@@ -413,10 +590,13 @@ def run_job(job_id):
             files.append((path, n + ext))
             view.update(status="done", bytes=size, seconds=round(dur))
         if not files:
-            raise Friendly("We found videos on that page but none could be downloaded. "
-                           "The site may block downloads or the files may be too large.")
+            if all(v["status"] == "too big" for v in job["items"]):
+                raise Friendly("Reelpack found the video, but it is over the limit of 1 GB per video.",
+                               "That video is too big", "too-big")
+            raise Friendly("Reelpack found a video on that page, but the site wouldn't hand over the file. "
+                           "Try a link from another site.", "The site wouldn't give us the video", "file-refused")
         job["state"] = "zipping"
-        zname = safe_name(host_of(job["url"]).replace("www.", ""), "videos") + "-videos.zip"
+        zname = safe_name(host_of(job["page"]).replace("www.", ""), "videos") + "-videos.zip"
         zpath = os.path.join(jdir, "pack.zip")
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
             for p, n in files:
@@ -424,11 +604,20 @@ def run_job(job_id):
                 os.remove(p)
         job.update(state="ready", zip=zpath, zip_name=zname, zip_bytes=os.path.getsize(zpath),
                    count=len(files))
+        outcome = f"ready-{len(files)}"
     except Friendly as e:
-        job.update(state="error", error=str(e))
-    except Exception:
-        job.update(state="error", error="Something went wrong on our side while reading that page. Please try again.")
+        outcome = e.code
+        job.update(state="error", error=str(e), title=e.title or "No zip this time")
+    except httpx.HTTPError as e:
+        outcome = type(e).__name__
+        job.update(state="error", title="That website didn't answer",
+                   error=f"{site_name(host)} took too long or dropped the connection. Try again in a few minutes.")
+    except Exception as e:
+        outcome = "bug-" + type(e).__name__
+        job.update(state="error", title="Something went wrong on our side",
+                   error="Reelpack stumbled while reading that page. Please try again.")
     finally:
+        log(host, outcome)
         job["ended"] = time.time()
         if job["state"] != "ready":
             shutil.rmtree(jdir, ignore_errors=True)
@@ -469,11 +658,23 @@ def _start():
     threading.Thread(target=janitor, daemon=True).start()
 
 
+def pick_link(s):
+    """The first link in whatever was pasted: with words around it, or without https://."""
+    s = s.strip()[:4000]
+    m = re.search(r"https?://[^\s<>\"']+", s, re.I)
+    if not m:
+        m = re.search(r"(?<![\w@.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:/[^\s<>\"']*)?", s, re.I)
+    if not m:
+        return s
+    u = m.group(0).rstrip(".,;:!?*")
+    while u.endswith(")") and u.count(")") > u.count("("):
+        u = u[:-1]
+    return u if re.match(r"https?://", u, re.I) else "https://" + u
+
+
 @app.post("/api/jobs")
 def create_job(body: JobIn):
-    url = body.url.strip()
-    if url and not re.match(r"^[a-z]+://", url, re.I):
-        url = "https://" + url
+    url = pick_link(body.url)
     active = sum(1 for j in JOBS.values() if j["state"] in ("queued", "finding", "downloading", "zipping"))
     if active >= 6:
         return JSONResponse({"error": "Reelpack is busy right now. Please try again in a few minutes."}, 429)
@@ -489,7 +690,7 @@ def job_status(jid: str):
     j = JOBS.get(jid)
     if not j:
         raise HTTPException(404, "This download has expired. Paste the link again.")
-    return {k: j.get(k) for k in ("state", "items", "error", "zip_name", "zip_bytes", "count")}
+    return {k: j.get(k) for k in ("state", "items", "title", "error", "zip_name", "zip_bytes", "count")}
 
 
 @app.get("/api/jobs/{jid}/zip")
