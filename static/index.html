@@ -117,11 +117,15 @@ function show(j,id){
   st.innerHTML=`<div class="panel"><h2>${words[j.state]||'Working…'}</h2><p>${n?`Found ${n} video${n>1?'s':''}.`:'This can take a minute for big files.'}</p>${list(j.items)}<div class="bar"><i></i></div></div>`;
   return false;
 }
+// on a phone the answer sits below the fold: bring it into view
+const see=()=>{const r=st.getBoundingClientRect();if(r.top<0||r.bottom>innerHeight)st.scrollIntoView({block:r.height>innerHeight?'start':'center'})};
 f.addEventListener('submit',async e=>{
   e.preventDefault();
   const url=u.value.trim(); if(!url)return;
   go.disabled=true; go.textContent='Working…';
+  u.blur();
   st.innerHTML='<div class="panel"><h2>Opening the page…</h2><p>Hang on a moment.</p><div class="bar"><i></i></div></div>';
+  see();
   try{
     const r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
     const d=await r.json();
@@ -135,7 +139,7 @@ f.addEventListener('submit',async e=>{
       if(show(j,d.id))break;
     }
   }catch(_){show({state:'error',error:'Could not reach Reelpack. Check your internet and try again.'})}
-  finally{go.disabled=false;go.textContent='Make zip'}
+  finally{go.disabled=false;go.textContent='Make zip';see()}
 });
 </script>
 </body>
