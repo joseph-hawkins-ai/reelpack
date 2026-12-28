@@ -34,6 +34,8 @@ JOB_TTL = 30 * 60          # files kept 30 min after a job ends
 JOB_TIMEOUT = 15 * 60      # a job may run 15 min at most
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+# Wikimedia asks tools to say who they are, and slows down ones that look like a browser.
+WIKI_UA = "Reelpack/1.1 (https://reelpack-production-4896c3f2.up.railway.app; https://github.com/joseph-hawkins-ai/reelpack)"
 VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv", ".ogg", ".avi", ".3gp", ".mpg", ".mpeg", ".ts")
 HLS_EXT = (".m3u8",)
 
@@ -126,6 +128,8 @@ def _guard(request):
     """Runs before every request, so also on each redirect."""
     check_public(str(request.url))
     check_allowed(str(request.url))
+    if host_match(host_of(str(request.url)), ["wikimedia.org", "wikipedia.org"]):
+        request.headers["User-Agent"] = WIKI_UA
 
 
 def client(**kw):
@@ -525,6 +529,9 @@ def run_job(job_id):
             raise Friendly("The page opened, but there was no video file in it that Reelpack can read. If this is a "
                            "list of videos, open one of them and paste that page's link instead.",
                            "No video found on that page", "no-video")
+        for n, it in enumerate(items, 1):  # streams are named by a long code: say something readable
+            if not it.get("title") and urlparse(it["url"]).path.lower().endswith(".m3u8"):
+                it["title"] = f"{site_name(host_of(job['page']))} video {n}"
         job["items"] = [{"title": it.get("title") or os.path.basename(unquote(urlparse(it["url"]).path)) or "video",
                          "status": "waiting", "bytes": 0} for it in items]
         job["state"] = "downloading"
@@ -582,7 +589,8 @@ def run_job(job_id):
             hashes.add(h.hexdigest())
             used += size
             ext = os.path.splitext(path)[1]
-            name = safe_name(view["title"].rsplit(".", 1)[0] if view["title"] else "", f"video-{i + 1}")
+            stem, e2 = os.path.splitext(view["title"] or "")
+            name = safe_name(stem if e2.lower() in VIDEO_EXT + HLS_EXT else view["title"], f"video-{i + 1}")
             n, k = name, 2
             while (n + ext).lower() in names:
                 n, k = f"{name}-{k}", k + 1
@@ -727,6 +735,15 @@ def health(mem: int = 0):
             pass
         out["mem"] = stat
     return out
+
+
+@app.middleware("http")
+async def fresh(request, call_next):
+    """Phones must not keep an old copy of the page after an update."""
+    resp = await call_next(request)
+    if not request.url.path.endswith("/zip"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static"), html=True), name="static")
